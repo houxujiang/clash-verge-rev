@@ -5,7 +5,7 @@ use crate::{
         subscription_proxy,
     },
     core::{
-        CoreManager, handle,
+        CoreManager, Timer, handle,
         manager::ConfigUpdate,
         notify::{NoticeStatus, Refresh, announce},
         validate::ValidationOutcome,
@@ -118,6 +118,13 @@ async fn perform_profile_update(
             let refresh = prepare_remote_refresh(downloaded, effective_options);
             let write = PROFILE_WRITE_LOCK.lock().await;
             save_remote_refresh(uid, url, original_profile_options, refresh).await?;
+            if is_manual_trigger {
+                if let Err(error) = Timer::global().refresh_after_manual_save(uid).await {
+                    logging!(error, Type::Timer, "Failed to refresh timer: {error:#}");
+                } else {
+                    handle::Handle::notify_timer_updated(uid);
+                }
+            }
             if !matches!(strategy, Strategy::Configured) {
                 handle::Handle::notice(NoticeStatus::UpdateWithClashProxy, profile_name.as_str());
             }
