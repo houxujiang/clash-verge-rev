@@ -1,6 +1,6 @@
 use crate::{
-    IProfiles, MissingProfileUrl, PrfExtra, PrfItem, PrfOption, ProfilePatchChanges, ProfilePatchError,
-    ProfileSourceChanged,
+    IProfiles, MissingProfileUrl, PrfItem, PrfOption, ProfilePatchChanges, ProfilePatchError, ProfileSourceChanged,
+    RemoteProfileRefresh,
 };
 use std::path::{Component, Path};
 use tristr::alias::String;
@@ -62,7 +62,23 @@ impl IProfiles {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum ProxyPreference {
+    Clash,
+    System,
+}
+
 impl PrfOption {
+    pub fn proxy_preference(&self) -> Option<ProxyPreference> {
+        if self.self_proxy == Some(true) {
+            Some(ProxyPreference::Clash)
+        } else if self.with_proxy == Some(true) {
+            Some(ProxyPreference::System)
+        } else {
+            None
+        }
+    }
+
     pub fn for_local(source: Option<&Self>) -> Self {
         let Some(source) = source else { return Self::default() };
         Self {
@@ -119,34 +135,33 @@ impl PrfItem {
         Ok(())
     }
 
+    /// Compare against the stored options before request overrides were applied.
     pub fn apply_remote_refresh(
         &mut self,
         url: &str,
-        extra: Option<PrfExtra>,
-        home: Option<String>,
-        updated: usize,
-        started: Option<&PrfOption>,
-        option: &PrfOption,
+        before_download: Option<&PrfOption>,
+        refresh: &RemoteProfileRefresh,
     ) -> Result<(), ProfileSourceChanged> {
         self.check_remote_source(url)?;
-        self.extra = extra;
-        self.home = home;
-        self.updated = Some(updated);
+        self.extra = refresh.extra;
+        self.home.clone_from(&refresh.home);
+        self.updated = Some(refresh.updated);
+
         let current = self.option.get_or_insert_default();
-        macro_rules! refresh_field {
+        macro_rules! refresh_unchanged {
             ($field:ident) => {
-                if current.$field.as_ref() == started.and_then(|o| o.$field.as_ref()) {
-                    patch_opt_field!(current, option, $field);
+                if current.$field.as_ref() == before_download.and_then(|o| o.$field.as_ref()) {
+                    patch_opt_field!(current, refresh.option, $field);
                 }
             };
         }
-        refresh_field!(allow_auto_update);
-        refresh_field!(update_interval);
-        refresh_field!(merge);
-        refresh_field!(script);
-        refresh_field!(rules);
-        refresh_field!(proxies);
-        refresh_field!(groups);
+        refresh_unchanged!(update_interval);
+        refresh_unchanged!(allow_auto_update);
+        refresh_unchanged!(merge);
+        refresh_unchanged!(script);
+        refresh_unchanged!(rules);
+        refresh_unchanged!(proxies);
+        refresh_unchanged!(groups);
         Ok(())
     }
 }
@@ -154,6 +169,20 @@ impl PrfItem {
 #[cfg(test)]
 mod tests {
     use crate::*;
+
+    #[test]
+    fn subscription_prefers_clash_over_system_proxy() {
+        let mut options = PrfOption {
+            self_proxy: Some(true),
+            with_proxy: Some(true),
+            ..Default::default()
+        };
+        assert_eq!(options.proxy_preference(), Some(ProxyPreference::Clash));
+        options.self_proxy = Some(false);
+        assert_eq!(options.proxy_preference(), Some(ProxyPreference::System));
+        options.with_proxy = None;
+        assert_eq!(options.proxy_preference(), None);
+    }
 
     #[test]
     fn patch_validates_before_lookup_and_replaces_options() -> Result<(), Box<dyn std::error::Error>> {
@@ -222,6 +251,40 @@ mod tests {
     }
 
     #[test]
+    fn refresh_preserves_edits_made_during_download() -> Result<(), Box<dyn std::error::Error>> {
+        let mut item: PrfItem = serde_yaml_ng::from_str(
+            "type: remote\nurl: original\noption: {update_interval: 30, allow_auto_update: true, script: old, rules: removed}",
+        )?;
+        let original = item.option.clone();
+        let refresh = RemoteProfileRefresh {
+            option: PrfOption {
+                merge: Some("generated".into()),
+                ..PrfOption::for_remote(original.as_ref(), None)
+            },
+            extra: None,
+            home: None,
+            updated: 2,
+            body: String::new(),
+        };
+        item.option = Some(serde_yaml_ng::from_str(
+            "update_interval: 60\nallow_auto_update: false\nscript: new",
+        )?);
+        item.apply_remote_refresh("original", original.as_ref(), &refresh)?;
+        let edited = item.option.as_mut().unwrap();
+        let created = edited.prepare_missing_companions(original.as_ref(), |kind| {
+            PrfItem::companion(kind, "created".into(), 2, String::new())
+        });
+        assert!(edited.rules.is_none());
+        assert_eq!(created.len(), 2);
+        assert_eq!(edited.update_interval, Some(60));
+        assert_eq!(edited.allow_auto_update, Some(false));
+        assert_eq!(edited.script.as_deref(), Some("new"));
+        assert_eq!(edited.merge.as_deref(), Some("generated"));
+        assert_eq!(item.updated, Some(2));
+        Ok(())
+    }
+
+    #[test]
     fn refresh_checks_source_before_merging_metadata() -> Result<(), Box<dyn std::error::Error>> {
         let mut item: PrfItem = serde_yaml_ng::from_str(
             "type: remote\nhome: old\noption: {allow_auto_update: false, timeout_seconds: 5, update_interval: 0}",
@@ -230,17 +293,21 @@ mod tests {
         item.url = Some("new".into());
         assert!(matches!(item.remote_update(false), Ok(RemoteUpdate::Disabled)));
         assert!(matches!(item.remote_update(true), Ok(RemoteUpdate::Fetch(url)) if url == "new"));
-        let started = item.option.clone();
-        let options = PrfOption::for_remote(started.as_ref(), Some(60));
+        let original = item.option.clone();
+        let options = PrfOption::for_remote(original.as_ref(), Some(60));
         assert_eq!(options.update_interval, Some(0));
         assert_eq!(options.allow_auto_update, Some(false));
         assert_eq!(options.timeout_seconds, None);
-        assert!(
-            item.apply_remote_refresh("old", None, None, 1, started.as_ref(), &options)
-                .is_err()
-        );
+        let refresh = RemoteProfileRefresh {
+            option: options,
+            extra: None,
+            home: None,
+            updated: 2,
+            body: String::new(),
+        };
+        assert!(item.apply_remote_refresh("old", original.as_ref(), &refresh).is_err());
         assert_eq!(item.home.as_deref(), Some("old"));
-        item.apply_remote_refresh("new", None, None, 2, started.as_ref(), &options)?;
+        item.apply_remote_refresh("new", original.as_ref(), &refresh)?;
         assert!(item.home.is_none());
         assert_eq!(item.updated, Some(2));
         assert_eq!(item.option.as_ref().and_then(|o| o.timeout_seconds), Some(5));

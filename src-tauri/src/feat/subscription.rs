@@ -46,13 +46,13 @@ async fn should_update_profile(uid: &str, ignore_auto_update: bool) -> Result<Op
 async fn perform_profile_update(
     uid: &str,
     url: &str,
-    profile_options: Option<&PrfOption>,
+    original_profile_options: Option<&PrfOption>,
     overrides: Option<&PrfOption>,
     is_manual_trigger: bool,
 ) -> Result<tokio::sync::MutexGuard<'static, ()>> {
-    let options = PrfOption::merge(profile_options, overrides);
-    let options = options.as_ref();
-    let configured_proxy = subscription_proxy(options);
+    let effective_options = PrfOption::merge(original_profile_options, overrides);
+    let effective_options = effective_options.as_ref();
+    let configured_proxy = subscription_proxy(effective_options);
     let profiles = Config::profiles().await;
     let profiles_arc = profiles.latest_arc();
     let profile_name = profiles_arc
@@ -97,7 +97,7 @@ async fn perform_profile_update(
             };
             tracing::Span::current().record("strategy", name);
             let started = std::time::Instant::now();
-            let result = download_subscription(url, options, proxy).await;
+            let result = download_subscription(url, effective_options, proxy).await;
             tracing::Span::current().record(elapsed_field, tracing::field::debug(started.elapsed()));
             match &result {
                 Ok(_) => logging!(info, Type::Config, "{success}"),
@@ -115,13 +115,9 @@ async fn perform_profile_update(
     let last_err = match result {
         Ok((strategy, downloaded)) => {
             // A persistence error must not replay a successful download with another transport.
-            let profiles = Config::profiles().await;
-            let snapshot = profiles.latest_arc();
-            let current = snapshot.get_item(uid)?;
-            current.check_remote_source(url)?;
-            let refresh = prepare_remote_refresh(downloaded, options).await?;
+            let refresh = prepare_remote_refresh(downloaded, effective_options);
             let write = PROFILE_WRITE_LOCK.lock().await;
-            save_remote_refresh(uid, url, profile_options, refresh).await?;
+            save_remote_refresh(uid, url, original_profile_options, refresh).await?;
             if !matches!(strategy, Strategy::Configured) {
                 handle::Handle::notice(NoticeStatus::UpdateWithClashProxy, profile_name.as_str());
             }
@@ -174,6 +170,7 @@ pub async fn update_profile(uid: &str, option: Option<&PrfOption>, is_manual_tri
                 };
                 let message = mask_err(&message);
                 let message = if profile_persisted {
+                    announce(Refresh::Profiles);
                     format!("订阅已保存，但未能确认已应用到内核: {message}")
                 } else {
                     message
