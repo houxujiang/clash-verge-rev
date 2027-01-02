@@ -12,7 +12,7 @@ use crate::{
         },
         read_optional_profile_file,
     },
-    core::{CoreManager, handle, timer::Timer, tray::Tray, validate::ValidationOutcome},
+    core::{CoreManager, handle, manager::ConfigUpdate, timer::Timer, tray::Tray, validate::ValidationOutcome},
     feat,
     utils::{dirs, help},
 };
@@ -45,7 +45,7 @@ pub async fn get_profiles() -> CmdResult<SharedDraft<IProfiles>> {
 #[tauri::command]
 #[specta::specta]
 pub async fn enhance_profiles() -> CmdResult<ValidationOutcome> {
-    match CoreManager::global().update_config_forced().await {
+    match CoreManager::global().update_config(ConfigUpdate::FORCED).await {
         Ok(outcome) if outcome.is_valid() => {
             handle::Handle::refresh_clash();
             Ok(outcome)
@@ -304,7 +304,8 @@ async fn perform_config_update(
     current_value: Option<&String>,
     current_profile: Option<&String>,
 ) -> CmdResult<ValidationOutcome> {
-    let update_result = run_profile_config_update_transition(|| CoreManager::global().update_config_forced()).await;
+    let update_result =
+        run_profile_config_update_transition(|| CoreManager::global().update_config(ConfigUpdate::FORCED)).await;
 
     match update_result {
         Ok(outcome) if outcome.is_valid() => handle_success(current_value).await,
@@ -416,13 +417,11 @@ pub async fn patch_profiles_config_by_profile_index(profile_index: String) -> Cm
 pub async fn patch_profile(index: std::string::String, profile: ProfilePatch) -> CmdResult {
     let profile: PrfItem = profile.into();
     let index: String = index.into();
-    let profiles = Config::profiles().await;
-    let should_refresh_timer = profiles.latest_arc().patch_changes_timer(&index, &profile);
 
     // Prevent an in-flight restore from overwriting a newer UI or chain selection.
     let records_a_selection = profile.selected.is_some();
 
-    patch_profile_item(&index, &profile)
+    let changes = patch_profile_item(&index, &profile)
         .await
         .with_error_code("PROFILE_UPDATE_FAILED")?;
 
@@ -430,7 +429,7 @@ pub async fn patch_profile(index: std::string::String, profile: ProfilePatch) ->
         profiles::supersede_selected_activation();
     }
 
-    if should_refresh_timer {
+    if changes.timer_changed {
         crate::process::AsyncHandler::spawn(move || async move {
             logging!(info, Type::Timer, "Timer update settings changed, refreshing timer...");
             if let Err(e) = crate::core::Timer::global().refresh().await {
